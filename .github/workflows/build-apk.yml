@@ -1,0 +1,107 @@
+name: Собрать APK Family VPN
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, family-vpn]
+    paths: ["app/**", ".github/workflows/build-apk.yml"]
+
+permissions:
+  contents: write
+
+env:
+  V2RAYNG_TAG: "2.4.3"   # версия v2rayNG, на основе которой собираем
+  NDK_VER: "30.0.16248370"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Скачать исходники v2rayNG
+        run: |
+          git clone --depth 1 --branch "$V2RAYNG_TAG" --recurse-submodules --shallow-submodules \
+            https://github.com/2dust/v2rayNG.git v2
+          cd v2/AndroidLibXrayLite && git fetch --tags --depth 50 -q || true
+          echo "LIB_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo '')" >> $GITHUB_ENV
+
+      - name: Применить патч Family VPN
+        run: python3 app/patch.py v2
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          log-accepted-android-sdk-licenses: false
+          packages: 'platforms;android-37.1 build-tools;37.0.0 platform-tools'
+
+      - name: NDK
+        run: |
+          echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --channel=0 --install "ndk;$NDK_VER" >/dev/null
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VER" >> $GITHUB_ENV
+          sed -i "10i\\    ndkVersion = \"$NDK_VER\"" v2/V2rayNG/app/build.gradle.kts
+
+      - name: Собрать libhevtun
+        run: |
+          cd v2 && bash compile-hevtun.sh
+          cp -r libs V2rayNG/app
+
+      - name: Скачать ядро Xray (libv2ray.aar)
+        run: |
+          TAG="$LIB_TAG"
+          [ -z "$TAG" ] && TAG=$(gh release view -R 2dust/AndroidLibXrayLite --json tagName -q .tagName)
+          echo "AndroidLibXrayLite: $TAG"
+          gh release download "$TAG" -R 2dust/AndroidLibXrayLite -p libv2ray.aar -D v2/V2rayNG/app/libs
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Ключ подписи
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > $RUNNER_TEMP/ks.jks
+            echo "KS_PASS=$KS_PASS" >> $GITHUB_ENV
+          else
+            echo "::warning::Секрет KEYSTORE_BASE64 не задан — подпись временным ключом (обновления потребуют переустановки)"
+            keytool -genkeypair -keystore $RUNNER_TEMP/ks.jks -storepass familyvpn -keypass familyvpn \
+              -alias familyvpn -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Family VPN"
+            echo "KS_PASS=familyvpn" >> $GITHUB_ENV
+          fi
+
+      - name: Сборка APK
+        run: |
+          cd v2/V2rayNG
+          echo "sdk.dir=${ANDROID_HOME}" > local.properties
+          chmod +x gradlew
+          ./gradlew assemblePlaystoreRelease \
+            -Pandroid.injected.signing.store.file=$RUNNER_TEMP/ks.jks \
+            -Pandroid.injected.signing.store.password=$KS_PASS \
+            -Pandroid.injected.signing.key.alias=familyvpn \
+            -Pandroid.injected.signing.key.password=$KS_PASS
+          mkdir -p $GITHUB_WORKSPACE/out
+          for f in app/build/outputs/apk/playstore/release/*.apk; do
+            abi=$(echo "$f" | grep -oE 'universal|arm64-v8a|armeabi-v7a|x86_64|x86' | head -1)
+            cp "$f" "$GITHUB_WORKSPACE/out/FamilyVPN-$abi.apk"
+          done
+          ls -la $GITHUB_WORKSPACE/out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FamilyVPN-apk
+          path: out/*.apk
+
+      - name: Выложить в Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${V2RAYNG_TAG}-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" out/*.apk -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Family VPN $TAG" \
+            --notes "Качай **FamilyVPN-universal.apk** (подходит на любой Android). Если телефон новый — можно FamilyVPN-arm64-v8a.apk, он меньше."
